@@ -1,0 +1,8 @@
+Debug/
+Release/
+SlotA/
+SlotB/
+*.launch
+.metadata/
+__pycache__/
+Drivers/
