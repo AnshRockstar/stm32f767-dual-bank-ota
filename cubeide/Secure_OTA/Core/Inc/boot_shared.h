@@ -25,7 +25,6 @@ typedef struct{
 
 
 _Static_assert(sizeof(boot_shared_t) == 32, "boot_shared_t must fill NOINIT exactly");
-static uint8_t update_mode =0;
-static uint32_t target_slot = SLOT_B;
+
 extern volatile boot_shared_t boot_shared;
 #endif /* INC_BOOT_SHARED_H_ */

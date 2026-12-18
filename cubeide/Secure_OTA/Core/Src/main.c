@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "boot_shared.h"
+#include "image_header.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -46,7 +47,8 @@
 UART_HandleTypeDef huart3;
 
 /* USER CODE BEGIN PV */
-/* USER CODE BEGIN PV */
+static uint8_t  update_mode = 0;
+static uint32_t target_slot = SLOT_A;
 __attribute__((section(".noinit")))  volatile boot_shared_t boot_shared;
 /* USER CODE END PV */
 
@@ -102,6 +104,37 @@ static void jump_to_app(uint32_t app_addr) {
 	((pFunction) app_reset)(); /* go! never returns */
 }
 
+
+/* CRC32, same algorithm as Python's zlib.crc32 */
+static uint32_t crc32_sw(const uint8_t *p, uint32_t len)
+{
+  uint32_t crc = 0xFFFFFFFFU;
+  while (len--)
+  {
+    crc ^= *p++;
+    for (int k = 0; k < 8; k++)
+      crc = (crc >> 1) ^ (0xEDB88320U & (0U - (crc & 1U)));
+  }
+  return ~crc;
+}
+
+
+
+static int image_valid(uint32_t base)
+{
+	const image_header_t *h =(const image_header_t *)base;
+	uint32_t app = base+IMG_HDR_SIZE;
+	uint32_t reset = *(volatile uint32_t *)(app+4u);
+
+	if(h->magic!=IMG_MAGIC) return 0;
+	if(h->size == 0 || h->size > (uint32_t)__slot_size-IMG_HDR_SIZE) return 0;
+	if(reset< app ||reset>= base+(uint32_t)__slot_size) return 0;
+	if(crc32_sw((const uint8_t *)app, h->size)!=h->crc32) return 0;
+	return 1;
+}
+
+
+
 #define SLOT_A_FIRST_SECTOR     FLASH_SECTOR_5
 #define SLOT_B_FIRST_SECTOR     FLASH_SECTOR_17
 #define SLOT_NUM_SECTORS         7u
@@ -147,6 +180,102 @@ static HAL_StatusTypeDef flash_write(uint32_t addr, const uint8_t *data,uint32_t
 	  HAL_FLASH_Lock();
 	  return st;
 }
+/* Write one header flag word (FF -> 0). base = slot start address. */
+static int write_flag(uint32_t base, volatile uint32_t *flag)
+{
+    if (*flag != FLAG_UNSET) return 0;      /* already written: never rewrite */
+
+    uint32_t addr = (uint32_t)flag;
+    if (addr < base || addr >= base + IMG_HDR_SIZE) return -1; /* stay in header */
+
+    HAL_FLASH_Unlock();
+    __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_EOP | FLASH_FLAG_ALL_ERRORS);
+    HAL_StatusTypeDef st = HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, addr, FLAG_SET);
+    HAL_FLASH_Lock();
+
+    return (st == HAL_OK && *flag == FLAG_SET) ? 0 : -1;  /* read back */
+}
+
+
+static int write_word_once(volatile uint32_t *w, uint32_t val)
+{
+	if(*w != FLAG_UNSET) return -1;
+	HAL_FLASH_Unlock();
+	HAL_StatusTypeDef st = HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD,(uint32_t)w,val);
+	HAL_FLASH_Lock();
+	return(st == HAL_OK && *w ==val)? 0:1;
+}
+
+
+
+#define SLOT_NONE  (-1)
+
+static int slot_usable(int slot)
+{
+    uint32_t base = slot_addr(slot);
+    volatile image_header_t *h = (volatile image_header_t *)base;
+    if (!image_valid(base))    return 0;
+    if (FLAG_IS_USED(h->bad))  return 0;
+    return 1;
+}
+
+static int pick_slot(void)
+{
+    int a = slot_usable(SLOT_A), b = slot_usable(SLOT_B);
+    if (!a && !b) return SLOT_NONE;
+    if (a && !b)  return SLOT_A;
+    if (b && !a)  return SLOT_B;
+
+    volatile image_header_t *ha = (volatile image_header_t *)slot_addr(SLOT_A);
+    volatile image_header_t *hb = (volatile image_header_t *)slot_addr(SLOT_B);
+    if (SEQ_OF(ha) > SEQ_OF(hb)) return SLOT_A;
+    if (SEQ_OF(hb) > SEQ_OF(ha)) return SLOT_B;
+    if (FLAG_IS_CONFIRMED(hb->confirmed) && !FLAG_IS_CONFIRMED(ha->confirmed)) return SLOT_B;
+    return SLOT_A;                                   /* tie -> A */
+}
+
+static void iwdg_start(void)                         /* ~8 s, LSI 32 kHz */
+{
+    IWDG->KR  = 0xCCCC;                              /* start (cannot be stopped) */
+    IWDG->KR  = 0x5555;                              /* unlock PR/RLR */
+    IWDG->PR  = 6;                                   /* /256 -> 125 Hz */
+    IWDG->RLR = 1000;                                /* 1000/125 = 8 s */
+    while (IWDG->SR) { }                             /* wait for update */
+    IWDG->KR  = 0xAAAA;                              /* reload */
+}
+
+static void boot_decide(void)                        /* returns only if nothing bootable */
+{
+	char msg[64]={0};
+    for (int pass = 0; pass < 2; pass++) {
+        int s = pick_slot();
+        if (s == SLOT_NONE) return;
+
+        uint32_t base = slot_addr(s);
+        volatile image_header_t *h = (volatile image_header_t *)base;
+        const char *name = (s == SLOT_A) ? "A" : "B";
+
+        if (FLAG_IS_CONFIRMED(h->confirmed)) {
+        	snprintf(msg,sizeof(msg),"boot slot %s v%lu (confirmed)\r\n", name, h->version);
+            bl_print(msg);
+            jump_to_app(base + IMG_HDR_SIZE);
+        }
+
+        for (int i = 0; i < 3; i++) {
+            if (!FLAG_IS_USED(h->trial[i])) {
+                write_flag(base, &h->trial[i]);
+                snprintf(msg,sizeof(msg),"boot slot %s v%lu TRIAL %d/3\r\n", name, h->version, i + 1);
+                bl_print(msg);
+                iwdg_start();
+                jump_to_app(base + IMG_HDR_SIZE);
+            }
+        }
+        snprintf(msg,sizeof(msg),"slot %s v%lu failed 3 trials -> BAD\r\n", name, h->version);
+        bl_print(msg);
+        write_flag(base, &h->bad);                    /* then loop picks the other slot */
+    }
+}
+
 
 #define ACK        0x79U
 #define NACK       0x1FU
@@ -208,10 +337,10 @@ static void rx_flush(void)                 /* after a bad packet: let the line g
 
 static void ota_receive(uint32_t slot)
 {
-uint8_t cmd,hdr[4], buf[CHUNK_MAX+1];
+uint8_t cmd,hdr[5], buf[CHUNK_MAX+1];
 uint32_t base = slot_addr(slot);
 uint32_t size=0,written=0;
-
+uint8_t s_flags = 0;
 
 __HAL_UART_CLEAR_OREFLAG(&huart3);
 
@@ -221,12 +350,13 @@ for(;;)
 
 	if(cmd =='S')
 	{
-		if(!uart_read(hdr, 4, 1000))
+		if(!uart_read(hdr, 5, 1000))
 		{
 			uart_send_byte(NACK);
 			continue;
 		}
 		size = hdr[0] | (hdr[1]<<8) | (hdr[2]<<16)|(hdr[3]<<24);
+		s_flags= hdr[4];
 		written =0;
 	      if (size == 0 || size > (uint32_t)__slot_size || slot_erase(slot) != HAL_OK)
 	      { uart_send_byte(NACK); continue; }
@@ -254,22 +384,37 @@ for(;;)
       written += len;
       uart_send_byte(ACK);
     }
-	else if (cmd == 'E')                        /* ---- END ---- */
-	    {
-	      uint32_t reset = *(volatile uint32_t *)(base + 4U);
-	      if (written != size || reset < base || reset >= base + (uint32_t)__slot_size)
-	      { uart_send_byte(NACK); continue; }       /* incomplete, or built for the wrong slot */
-	      uart_send_byte(ACK);
-	      char m[64];
-	      snprintf(m, sizeof m, "\r\nBL: image written (uart errors=%lu), jumping\r\n", (unsigned long)uart_err);
-	      bl_print(m);
-	      HAL_Delay(20);
-	      jump_to_app(base);
-	      bl_print("BL: jump failed\r\n");
-	    }
+    else if (cmd == 'E')
+    {
+      if (written != size || !image_valid(base))
+      { uart_send_byte(NACK); continue; }      /* incomplete, corrupt or wrong slot */
+      uint32_t other =(slot ==SLOT_A)? SLOT_B:SLOT_A;
+      volatile image_header_t *hn = (volatile image_header_t *)base;
+      volatile image_header_t *ho = (volatile image_header_t *)slot_addr(other);
+      int other_ok = slot_usable(other);
+      if(other_ok && hn->version < ho->version && !(s_flags& 1))
+      {
+    	  write_flag(base, &hn->bad);
+    	   uart_send_byte(NACK);
+    	   bl_print("\r\nBL: REJECT lower version (use --downgrade)\r\n");
+    	   continue;
+      }
+      write_word_once(&hn->seq, (other_ok ? SEQ_OF(ho) : 0u) + 1u);
+      uart_send_byte(ACK);
+      bl_print("\r\nBL: image written + CRC OK, jumping\r\n");
+      HAL_Delay(50);          /* let the ACK/text go out */
+      NVIC_SystemReset();     /* new image goes through boot_decide -> TRIAL */
+    }
+    else if (cmd == 'U')                    /* PC asks again: repeat the prompt */
+    {
+      bl_print(slot == SLOT_A ? "BL: update mode, target = slot A\r\n"
+                              : "BL: update mode, target = slot B\r\n");
+      bl_print("READY\r\n");
+    }
 	    /* any other byte is ignored */
 	  }
 }
+
 
 
 
@@ -324,8 +469,7 @@ int main(void)
 	  {
 	    bl_print("BL: normal boot\r\n");
 	    HAL_Delay(20);
-	    jump_to_app((uint32_t)__slot_a_start);
-	    jump_to_app((uint32_t)__slot_b_start);
+	    boot_decide();
 	    bl_print("BL: no valid app in any slot\r\n");
 	    update_mode = 1;          /* nothing to run, so wait for an image */
 	    target_slot = SLOT_A;

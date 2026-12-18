@@ -23,6 +23,7 @@
 /* USER CODE BEGIN Includes */
 #include "boot_shared.h"
 #include <string.h>
+#include "image_header.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -45,7 +46,18 @@
 UART_HandleTypeDef huart3;
 
 /* USER CODE BEGIN PV */
-/* USER CODE BEGIN PV */
+
+
+
+
+#ifndef APP_VERSION
+#define APP_VERSION 1
+#endif
+
+__attribute__((used))
+const uint32_t app_info[2] = { 0x53524556u /* "VERS" */, APP_VERSION };
+
+
 __attribute__((section(".noinit"))) volatile boot_shared_t boot_shared;
 static uint8_t rx_byte;
 static volatile uint8_t update_requested=0;
@@ -62,6 +74,9 @@ static void MX_USART3_UART_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+
+
+
 extern uint32_t g_pfnVectors[];
 /* Called by HAL from the USART3 interrupt when 1 byte has arrived */
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
@@ -84,12 +99,25 @@ static void request_update_and_reset(void)
   const char *msg = "APP: update requested, rebooting to bootloader\r\n";
   HAL_UART_Transmit(&huart3, (uint8_t *)msg, strlen(msg), 100);
 
-  boot_shared.from_slot = ((uint32_t)g_pfnVectors == 0x08120000U) ? SLOT_B : SLOT_A;
+  boot_shared.from_slot = ((uint32_t)g_pfnVectors >= 0x08100000U) ? SLOT_B : SLOT_A;
   boot_shared.magic_inv = ~BOOT_MAGIC_UPDATE;
   boot_shared.magic     = BOOT_MAGIC_UPDATE;     /* written LAST */
   __DSB();                                       /* make sure RAM writes are done */
   NVIC_SystemReset();                            /* never returns */
 }
+
+static void app_confirm(void)
+{
+	uint32_t base = (uint32_t)g_pfnVectors - IMG_HDR_SIZE;
+	volatile image_header_t *h = (volatile image_header_t *)base;
+	if(h->magic!= IMG_MAGIC) return;
+	if(h->confirmed != FLAG_UNSET) return;
+
+	HAL_FLASH_Unlock();
+	HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD,(uint32_t)&h->confirmed, FLAG_SET);
+	HAL_FLASH_Lock();
+}
+
 /* USER CODE END 0 */
 
 /**
@@ -102,8 +130,8 @@ int main(void)
   /* USER CODE BEGIN 1 */
 	 SCB->VTOR = (uint32_t)g_pfnVectors;  /* point interrupts to THIS app's table */
 	  __DSB();
-
-	  const uint8_t in_slot_b = ((uint32_t)g_pfnVectors == 0x08120000U);
+	  (void)*(volatile const uint32_t *)&app_info[1];
+	  const uint8_t in_slot_b = ((uint32_t)g_pfnVectors >= 0x08100000U);
 	  GPIO_TypeDef *led_port  = in_slot_b ? LD2_GPIO_Port : LD1_GPIO_Port;
 	  uint16_t      led_pin   = in_slot_b ? LD2_Pin       : LD1_Pin;   /* blue : green */
 
@@ -132,6 +160,10 @@ int main(void)
   MX_GPIO_Init();
   MX_USART3_UART_Init();
   /* USER CODE BEGIN 2 */
+#ifdef BROKEN_TEST
+  while (1) { }          /* hang: no IWDG kick, no confirm */
+#endif
+
   HAL_UART_Receive_IT(&huart3, &rx_byte, 1);
   /* USER CODE END 2 */
 
@@ -142,6 +174,15 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+	  IWDG->KR =0xAAAA;
+
+	  static uint8_t confirmed_done =0;
+	  if(!confirmed_done && HAL_GetTick()>5000)
+	  {
+		  app_confirm();
+		  confirmed_done=1;
+	  }
+
 	  if(update_requested) request_update_and_reset();
 	  HAL_GPIO_TogglePin(led_port, led_pin);
       HAL_Delay(200);
