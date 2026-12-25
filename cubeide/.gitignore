@@ -6,3 +6,8 @@ SlotB/
 .metadata/
 __pycache__/
 Drivers/
+
+# signing / encryption keys: never commit
+keys/
+*.pem
+*.key
