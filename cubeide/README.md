@@ -1,4 +1,9 @@
-# Dual-bank OTA bootloader, STM32CubeIDE version (Phase 3)
+# STM32CubeIDE projects
+
+> This file describes the early Phase 3 layout. The current design (64 KB bootloader,
+> signed + encrypted images, anti-rollback) is in the root `README.md` and `docs/`.
+
+## Phase 3 notes
 
 NUCLEO-F767ZI, flash in dual-bank mode (nDBANK = 0).
 
