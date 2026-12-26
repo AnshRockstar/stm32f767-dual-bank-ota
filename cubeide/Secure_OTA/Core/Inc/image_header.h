@@ -27,11 +27,14 @@ typedef struct
     uint32_t trial[3];   /* 0x14  written by BL before each trial boot */
     uint32_t bad;        /* 0x20  written by BL after 3 failed trials */
     uint32_t seq;
+    uint8_t signature[64];
+    uint32_t sec_version;
+    uint8_t nonce[16];
     /* rest of the 0x200 bytes: 0xFF padding (Phase 5: signature)      */
 } image_header_t;
 
 
-_Static_assert(sizeof(image_header_t) == 0x28, "header layout");
+_Static_assert(sizeof(image_header_t) == 0x7C, "header layout");
 
 /* safe-direction reads (a power cut can leave half-written words) */
 #define FLAG_IS_CONFIRMED(w)  ((w) == FLAG_SET)    /* only exact 0 */

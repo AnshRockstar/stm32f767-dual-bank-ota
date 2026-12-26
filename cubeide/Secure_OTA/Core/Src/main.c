@@ -25,6 +25,11 @@
 #include <string.h>
 #include "boot_shared.h"
 #include "image_header.h"
+#include "sha256.h"
+#include "uECC.h"
+#include "pubkey.h"
+#include "aes.h"
+#include "aes_key.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -34,7 +39,7 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-
+#define SIG_OK  0x5A5A3C3Cu        /* unusual value: hard to hit by a glitch */
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -58,7 +63,7 @@ static void MPU_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_USART3_UART_Init(void);
 /* USER CODE BEGIN PFP */
-
+static uint32_t image_sig_check(uint32_t base);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -70,6 +75,19 @@ typedef void (*pFunction)(void);
 
 static void bl_print(const char *s) {
 	HAL_UART_Transmit(&huart3, (uint8_t*) s, strlen(s), 1000);
+}
+
+static void bl_print_u32(uint32_t v)
+{
+	char b[11];
+	int i=10;
+	b[i]=0;
+	do
+	{
+		b[--i]='0'+(v%10);
+		v/=10;
+	}while(v);
+	bl_print(&b[i]);
 }
 
 static void jump_to_app(uint32_t app_addr) {
@@ -128,13 +146,39 @@ static int image_valid(uint32_t base)
 
 	if(h->magic!=IMG_MAGIC) return 0;
 	if(h->size == 0 || h->size > (uint32_t)__slot_size-IMG_HDR_SIZE) return 0;
+
 	if(reset< app ||reset>= base+(uint32_t)__slot_size) return 0;
 	if(crc32_sw((const uint8_t *)app, h->size)!=h->crc32) return 0;
+	if (image_sig_check(base) != SIG_OK) return 0;
+	if (image_sig_check(base) != SIG_OK) return 0;   /* 2nd time: glitch hardening */
 	return 1;
+	return 1;
+}
+
+/* hash exactly what ota.py signs: magic|version|size | sec_version | app */
+static void image_hash(uint32_t base, uint8_t out[32])
+{
+    const image_header_t *h = (const image_header_t *)base;
+    sha256_ctx c;
+    sha256_init(&c);
+    sha256_update(&c, (const uint8_t *)base, 12);                 /* magic,version,size */
+    sha256_update(&c, (const uint8_t *)&h->sec_version, 4);       /* 0x68 */
+    sha256_update(&c, (const uint8_t *)(base + IMG_HDR_SIZE), h->size);  /* app */
+    sha256_final(&c, out);
 }
 
 
 
+
+static uint32_t image_sig_check(uint32_t base)
+{
+    const image_header_t *h = (const image_header_t *)base;
+    uint8_t hsh[32];
+    image_hash(base, hsh);
+    if (!uECC_verify(PUBKEY, hsh, 32, h->signature, uECC_secp256r1()))
+        return 0;
+    return SIG_OK;
+}
 #define SLOT_A_FIRST_SECTOR     FLASH_SECTOR_5
 #define SLOT_B_FIRST_SECTOR     FLASH_SECTOR_17
 #define SLOT_NUM_SECTORS         7u
@@ -206,7 +250,33 @@ static int write_word_once(volatile uint32_t *w, uint32_t val)
 	return(st == HAL_OK && *w ==val)? 0:1;
 }
 
+/* ---- M4: anti-rollback counter in sector 4 ---- */
+#define SECCNT_BASE   0x08010000u          /* sector 4, 64 KB */
+#define SECCNT_WORDS  16384u               /* 64 KB / 4 */
 
+static uint32_t sec_min_read(void)
+{
+    volatile uint32_t *w = (volatile uint32_t *)SECCNT_BASE;
+    uint32_t n = 0;
+    while (n < SECCNT_WORDS && w[n] != FLAG_UNSET) n++;   /* count used words */
+    return n;
+}
+
+static void sec_min_raise(uint32_t target)
+{
+    volatile uint32_t *w = (volatile uint32_t *)SECCNT_BASE;
+    if (target > SECCNT_WORDS) return;      /* nonsense value: do nothing */
+    uint32_t n = sec_min_read();
+    if (n >= target) return;                /* already high enough */
+
+    HAL_FLASH_Unlock();
+    __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_EOP | FLASH_FLAG_ALL_ERRORS);
+    while (n < target) {
+        if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, (uint32_t)&w[n], 0) != HAL_OK) break;
+        n++;
+    }
+    HAL_FLASH_Lock();
+}
 
 #define SLOT_NONE  (-1)
 
@@ -216,6 +286,7 @@ static int slot_usable(int slot)
     volatile image_header_t *h = (volatile image_header_t *)base;
     if (!image_valid(base))    return 0;
     if (FLAG_IS_USED(h->bad))  return 0;
+    if (h->sec_version < sec_min_read()) return 0;   /* M4: too old, rollback */
     return 1;
 }
 
@@ -246,7 +317,7 @@ static void iwdg_start(void)                         /* ~8 s, LSI 32 kHz */
 
 static void boot_decide(void)                        /* returns only if nothing bootable */
 {
-	char msg[64]={0};
+
     for (int pass = 0; pass < 2; pass++) {
         int s = pick_slot();
         if (s == SLOT_NONE) return;
@@ -254,24 +325,26 @@ static void boot_decide(void)                        /* returns only if nothing 
         uint32_t base = slot_addr(s);
         volatile image_header_t *h = (volatile image_header_t *)base;
         const char *name = (s == SLOT_A) ? "A" : "B";
-
         if (FLAG_IS_CONFIRMED(h->confirmed)) {
-        	snprintf(msg,sizeof(msg),"boot slot %s v%lu (confirmed)\r\n", name, h->version);
-            bl_print(msg);
+        	bl_print("boot slot "); bl_print(name); bl_print(" v");
+        	bl_print_u32(h->version); bl_print(" (confirmed)\r\n");
+            sec_min_raise(h->sec_version);
+            bl_print("min_sec = "); bl_print_u32(sec_min_read()); bl_print("\r\n");
             jump_to_app(base + IMG_HDR_SIZE);
         }
 
         for (int i = 0; i < 3; i++) {
             if (!FLAG_IS_USED(h->trial[i])) {
                 write_flag(base, &h->trial[i]);
-                snprintf(msg,sizeof(msg),"boot slot %s v%lu TRIAL %d/3\r\n", name, h->version, i + 1);
-                bl_print(msg);
+                bl_print("boot slot "); bl_print(name); bl_print(" v");
+                bl_print_u32(h->version); bl_print(" TRIAL ");
+                bl_print_u32(i + 1); bl_print("/3\r\n");
                 iwdg_start();
                 jump_to_app(base + IMG_HDR_SIZE);
             }
         }
-        snprintf(msg,sizeof(msg),"slot %s v%lu failed 3 trials -> BAD\r\n", name, h->version);
-        bl_print(msg);
+        bl_print("slot "); bl_print(name); bl_print(" v");
+        bl_print_u32(h->version); bl_print(" failed 3 trials -> BAD\r\n");
         write_flag(base, &h->bad);                    /* then loop picks the other slot */
     }
 }
@@ -334,7 +407,28 @@ static void rx_flush(void)                 /* after a bad packet: let the line g
   HAL_Delay(50);
   rb_tail = rb_head;
 }
+/* M5: decrypt one 'D' packet in RAM (AES-128-CTR). Header (first 0x200) is plain. */
+static void ctr_decrypt(uint32_t base, uint32_t off, uint8_t *buf, uint16_t len)
+{
+    if (off < IMG_HDR_SIZE) return;                     /* header is not encrypted */
 
+    const image_header_t *h = (const image_header_t *)base; /* header already in flash */
+    uint8_t iv[16];
+    memcpy(iv, h->nonce, 16);
+
+    /* counter = nonce + block number (16-byte big-endian add, like the PC) */
+    uint32_t blk = (off - IMG_HDR_SIZE) / 16;
+    for (int i = 15; i >= 0 && blk; i--) {
+        uint32_t s = iv[i] + (blk & 0xFF);
+        iv[i] = (uint8_t)s;
+        blk   = (blk >> 8) + (s >> 8);                  /* carry to next byte */
+    }
+
+    struct AES_ctx ctx;
+    AES_init_ctx_iv(&ctx, AES_KEY, iv);
+    AES_CTR_xcrypt_buffer(&ctx, buf, len);              /* cipher ^ stream = plain */
+    memset(&ctx, 0, sizeof ctx);                        /* wipe key copy from RAM */
+}
 static void ota_receive(uint32_t slot)
 {
 uint8_t cmd,hdr[5], buf[CHUNK_MAX+1];
@@ -378,7 +472,9 @@ for(;;)
 
       if (off + len == written) { uart_send_byte(ACK); continue; }  /* resend of last packet: already written */
 
-      if (off != written || flash_write(base + off, buf, len) != HAL_OK)
+      if (off != written) { rx_flush(); uart_send_byte(NACK); continue; }
+      ctr_decrypt(base, off, buf, len);                       /* M5 */
+      if (flash_write(base + off, buf, len) != HAL_OK)
       { rx_flush(); uart_send_byte(NACK); continue; }
 
       written += len;
@@ -386,8 +482,27 @@ for(;;)
     }
     else if (cmd == 'E')
     {
-      if (written != size || !image_valid(base))
-      { uart_send_byte(NACK); continue; }      /* incomplete, corrupt or wrong slot */
+      if (written != size)
+      { uart_send_byte(NACK); bl_print("\r\nBL: REJECT incomplete image\r\n"); continue; }
+      if (!image_valid(base))
+      { uart_send_byte(NACK); bl_print("\r\nBL: REJECT CRC/signature\r\n"); continue; }
+      volatile image_header_t *hc = (volatile image_header_t *)base;
+      if (hc->confirmed != FLAG_UNSET || hc->trial[0] != FLAG_UNSET ||
+          hc->trial[1] != FLAG_UNSET  || hc->trial[2] != FLAG_UNSET ||
+          hc->bad != FLAG_UNSET       || hc->seq != FLAG_UNSET)
+      {
+        write_flag(base, &hc->bad);            /* never boot this one */
+        uart_send_byte(NACK);
+        bl_print("\r\nBL: REJECT preset flags\r\n");
+        continue;
+      }
+      if (hc->sec_version < sec_min_read())
+      {
+        write_flag(base, &hc->bad);
+        uart_send_byte(NACK);
+        bl_print("\r\nBL: REJECT sec_version too old (rollback)\r\n");
+        continue;
+      }
       uint32_t other =(slot ==SLOT_A)? SLOT_B:SLOT_A;
       volatile image_header_t *hn = (volatile image_header_t *)base;
       volatile image_header_t *ho = (volatile image_header_t *)slot_addr(other);
@@ -401,7 +516,7 @@ for(;;)
       }
       write_word_once(&hn->seq, (other_ok ? SEQ_OF(ho) : 0u) + 1u);
       uart_send_byte(ACK);
-      bl_print("\r\nBL: image written + CRC OK, jumping\r\n");
+      bl_print("\r\nBL: image verified (CRC + signature OK), rebooting\r\n");
       HAL_Delay(50);          /* let the ACK/text go out */
       NVIC_SystemReset();     /* new image goes through boot_decide -> TRIAL */
     }

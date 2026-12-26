@@ -1,10 +1,18 @@
 """ota.py - put the board in update mode and send the right .bin."""
+import hashlib
 import struct
 import sys
 import time
 import serial                                # pip install pyserial
 import zlib
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+import hashlib
+import os
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
+SEC_VERSION = next((int(a.split("=")[1]) for a in sys.argv if a.startswith("--sec=")), 1)
 IMG_MAGIC = 0x21474D49
 HDR_SIZE = 0x200
 ACK, NACK = 0x79, 0x1F
@@ -23,13 +31,51 @@ def read_version(app):
 
 
 
+def load_key():
+    with open("keys/private.pem", "rb") as f:
+        return serialization.load_pem_private_key(f.read(), None)
+
+
 def make_image(app,version):
-    """Return the header+app.  Header = magic,version,size,CR32"""
+    """Header: magic,version,size,crc | flags FF | signature | sec_version | FF pad"""
     crc = zlib.crc32(app) & 0xFFFFFFFF
-    hdr = struct.pack("<IIII", IMG_MAGIC, version, len(app), crc)
-    hdr+=b"\xFF"*(HDR_SIZE-len(hdr))
-    print("make_image: magic=%08x version=%d size=%d crc=%08x" % (IMG_MAGIC, version, len(app), crc))
-    return hdr + app
+    head = struct.pack("<III", IMG_MAGIC, version, len(app))
+    secv = struct.pack("<I", SEC_VERSION)
+     # what we sign: magic|version|size|sec_version|app
+    der = load_key().sign(head + secv + app, ec.ECDSA(hashes.SHA256()))
+    r, s = decode_dss_signature(der)
+    sig = r.to_bytes(32, "big") + s.to_bytes(32, "big")
+    print("expected hash", hashlib.sha256(head + secv + app).hexdigest())
+    hdr  = head + struct.pack("<I", crc)        # 0x00..0x0F
+    hdr += b"\xFF" * (0x28 - len(hdr))          # flags + seq stay FF
+    hdr += sig                                  # 0x28..0x67
+    hdr += secv                                 # 0x68..0x6B
+    hdr += b"\xFF" * (HDR_SIZE - len(hdr))
+    print(f"make_image: v{version} sec{SEC_VERSION} size={len(app)} "
+          f"crc={crc:08x} sig={sig[:4].hex()}...")
+    atk = next((a.split("=")[1] for a in sys.argv if a.startswith("--attack=")), None)
+    if atk == "byte":        # change 1 app byte AFTER signing, and fix the CRC (Phase 4 would accept!)
+        app = bytearray(app); app[100] ^= 0x01; app = bytes(app)
+        hdr = hdr[:12] + struct.pack("<I", zlib.crc32(app) & 0xFFFFFFFF) + hdr[16:]
+    elif atk == "version":   # bump version after signing
+        hdr = hdr[:4] + struct.pack("<I", 99) + hdr[8:]
+    elif atk == "wrongkey":  # attacker signs with their own key
+        k = ec.generate_private_key(ec.SECP256R1())
+        r, s = decode_dss_signature(k.sign(head + secv + app, ec.ECDSA(hashes.SHA256())))
+        hdr = hdr[:0x28] + r.to_bytes(32, "big") + s.to_bytes(32, "big") + hdr[0x68:]
+    elif atk == "nosig":     # no signature at all
+        hdr = hdr[:0x28] + b"\xFF" * 64 + hdr[0x68:]
+    elif atk == "flags":     # pre-set confirmed = 0
+        hdr = hdr[:0x10] + b"\x00\x00\x00\x00" + hdr[0x14:]
+    if atk: print("ATTACK:", atk)
+    nonce = os.urandom(16)                         # NEW every upload
+    hdr = hdr[:0x6C] + nonce + hdr[0x7C:]          # nonce at 0x6C..0x7B
+    key = open("keys/aes.key", "rb").read()
+    if atk == "aeskey": key = os.urandom(16)       # attack: wrong AES key
+    enc = Cipher(algorithms.AES(key), modes.CTR(nonce)).encryptor()
+    app_enc = enc.update(app) + enc.finalize()
+    print(f"  encrypted: nonce={nonce[:4].hex()}... app[0:8] {app[:8].hex()} -> {app_enc[:8].hex()}")
+    return hdr + app_enc                           # header PLAIN, app ENCRYPTED
 
 def fail(msg):
     print("FAIL:", msg)
@@ -113,17 +159,19 @@ def main():
         # 5. END: BL checks CRC + version, writes seq, reboots
         ser.write(b"E")
         reply = b""
-        end = time.time() + 3
+        end = time.time() + 15
         while time.time() < end:                            # loop, never touch ser.timeout
             reply += ser.read(64)
             if b"\n" in reply and (b"rebooting" in reply or b"REJECT" in reply):
                 break
         print("  <", reply)
-        if b"REJECT" in reply:
-            fail("lower version refused, run again with --downgrade")
-        if reply[:1] == bytes([ACK]) or b"rebooting" in reply:
+        if reply[:1] == bytes([ACK]):
             print("OK: update done, board reboots into the new image (TRIAL)")
             wait_for(ser, "boot slot", 3)                   # show the BL boot line
+        elif b"REJECT lower" in reply:
+            fail("lower version refused, run again with --downgrade")
+        elif b"REJECT" in reply:
+            fail("rejected by BL: " + reply.split(b"REJECT")[1].split(b"\r")[0].decode())
         else:
             fail("end rejected (CRC/size wrong?)")
 

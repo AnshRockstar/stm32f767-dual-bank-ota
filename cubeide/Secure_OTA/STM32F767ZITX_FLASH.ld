@@ -46,14 +46,13 @@ MEMORY
 {
   RAM    (xrw)    : ORIGIN = 0x20000000,   LENGTH = 512K-32
   NOINIT (rw)     : ORIGIN = 0x2007FFE0,   LENGTH = 32 
-  FLASH    (rx)    : ORIGIN = 0x8000000,   LENGTH = 32K
-  JOURNAL (r)      : ORIGIN = 0x8008000,   LENGTH = 32K
+  FLASH    (rx)    : ORIGIN = 0x8000000,   LENGTH = 64K
   SLOT_A  (r)      : ORIGIN = 0x8020000,   LENGTH = 896K
   SLOT_B   (r)     : ORIGIN = 0x8120000,   LENGTH = 896K
   
 }
 
-__journal_start = ORIGIN(JOURNAL);
+
 __slot_a_start = ORIGIN(SLOT_A);
 __slot_b_start = ORIGIN(SLOT_B);
 __slot_size =  LENGTH(SLOT_A);
