@@ -179,13 +179,6 @@ static uint32_t image_sig_check(uint32_t base)
         return 0;
     return SIG_OK;
 }
-static void bl_print_hex(const uint8_t *p, uint32_t n)
-{
-    static const char hx[] = "0123456789abcdef";
-    char s[3] = {0};
-    while (n--) { s[0] = hx[*p >> 4]; s[1] = hx[*p++ & 15]; bl_print(s); }
-}
-
 #define SLOT_A_FIRST_SECTOR     FLASH_SECTOR_5
 #define SLOT_B_FIRST_SECTOR     FLASH_SECTOR_17
 #define SLOT_NUM_SECTORS         7u
@@ -489,8 +482,10 @@ for(;;)
     }
     else if (cmd == 'E')
     {
-      if (written != size || !image_valid(base))
-      { uart_send_byte(NACK); continue; }      /* incomplete, corrupt or wrong slot */
+      if (written != size)
+      { uart_send_byte(NACK); bl_print("\r\nBL: REJECT incomplete image\r\n"); continue; }
+      if (!image_valid(base))
+      { uart_send_byte(NACK); bl_print("\r\nBL: REJECT CRC/signature\r\n"); continue; }
       volatile image_header_t *hc = (volatile image_header_t *)base;
       if (hc->confirmed != FLAG_UNSET || hc->trial[0] != FLAG_UNSET ||
           hc->trial[1] != FLAG_UNSET  || hc->trial[2] != FLAG_UNSET ||
@@ -521,7 +516,7 @@ for(;;)
       }
       write_word_once(&hn->seq, (other_ok ? SEQ_OF(ho) : 0u) + 1u);
       uart_send_byte(ACK);
-      bl_print("\r\nBL: image written + CRC OK, jumping\r\n");
+      bl_print("\r\nBL: image verified (CRC + signature OK), rebooting\r\n");
       HAL_Delay(50);          /* let the ACK/text go out */
       NVIC_SystemReset();     /* new image goes through boot_decide -> TRIAL */
     }
