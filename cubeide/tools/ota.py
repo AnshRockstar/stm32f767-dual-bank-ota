@@ -9,6 +9,9 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 import hashlib
+import os
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
 SEC_VERSION = next((int(a.split("=")[1]) for a in sys.argv if a.startswith("--sec=")), 1)
 IMG_MAGIC = 0x21474D49
 HDR_SIZE = 0x200
@@ -65,7 +68,14 @@ def make_image(app,version):
     elif atk == "flags":     # pre-set confirmed = 0
         hdr = hdr[:0x10] + b"\x00\x00\x00\x00" + hdr[0x14:]
     if atk: print("ATTACK:", atk)
-    return hdr + app
+    nonce = os.urandom(16)                         # NEW every upload
+    hdr = hdr[:0x6C] + nonce + hdr[0x7C:]          # nonce at 0x6C..0x7B
+    key = open("keys/aes.key", "rb").read()
+    if atk == "aeskey": key = os.urandom(16)       # attack: wrong AES key
+    enc = Cipher(algorithms.AES(key), modes.CTR(nonce)).encryptor()
+    app_enc = enc.update(app) + enc.finalize()
+    print(f"  encrypted: nonce={nonce[:4].hex()}... app[0:8] {app[:8].hex()} -> {app_enc[:8].hex()}")
+    return hdr + app_enc                           # header PLAIN, app ENCRYPTED
 
 def fail(msg):
     print("FAIL:", msg)

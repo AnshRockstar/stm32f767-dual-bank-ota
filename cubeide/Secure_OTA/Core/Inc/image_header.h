@@ -29,11 +29,12 @@ typedef struct
     uint32_t seq;
     uint8_t signature[64];
     uint32_t sec_version;
+    uint8_t nonce[16];
     /* rest of the 0x200 bytes: 0xFF padding (Phase 5: signature)      */
 } image_header_t;
 
 
-_Static_assert(sizeof(image_header_t) == 0x6C, "header layout");
+_Static_assert(sizeof(image_header_t) == 0x7C, "header layout");
 
 /* safe-direction reads (a power cut can leave half-written words) */
 #define FLAG_IS_CONFIRMED(w)  ((w) == FLAG_SET)    /* only exact 0 */

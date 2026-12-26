@@ -28,6 +28,8 @@
 #include "sha256.h"
 #include "uECC.h"
 #include "pubkey.h"
+#include "aes.h"
+#include "aes_key.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -412,7 +414,28 @@ static void rx_flush(void)                 /* after a bad packet: let the line g
   HAL_Delay(50);
   rb_tail = rb_head;
 }
+/* M5: decrypt one 'D' packet in RAM (AES-128-CTR). Header (first 0x200) is plain. */
+static void ctr_decrypt(uint32_t base, uint32_t off, uint8_t *buf, uint16_t len)
+{
+    if (off < IMG_HDR_SIZE) return;                     /* header is not encrypted */
 
+    const image_header_t *h = (const image_header_t *)base; /* header already in flash */
+    uint8_t iv[16];
+    memcpy(iv, h->nonce, 16);
+
+    /* counter = nonce + block number (16-byte big-endian add, like the PC) */
+    uint32_t blk = (off - IMG_HDR_SIZE) / 16;
+    for (int i = 15; i >= 0 && blk; i--) {
+        uint32_t s = iv[i] + (blk & 0xFF);
+        iv[i] = (uint8_t)s;
+        blk   = (blk >> 8) + (s >> 8);                  /* carry to next byte */
+    }
+
+    struct AES_ctx ctx;
+    AES_init_ctx_iv(&ctx, AES_KEY, iv);
+    AES_CTR_xcrypt_buffer(&ctx, buf, len);              /* cipher ^ stream = plain */
+    memset(&ctx, 0, sizeof ctx);                        /* wipe key copy from RAM */
+}
 static void ota_receive(uint32_t slot)
 {
 uint8_t cmd,hdr[5], buf[CHUNK_MAX+1];
@@ -456,7 +479,9 @@ for(;;)
 
       if (off + len == written) { uart_send_byte(ACK); continue; }  /* resend of last packet: already written */
 
-      if (off != written || flash_write(base + off, buf, len) != HAL_OK)
+      if (off != written) { rx_flush(); uart_send_byte(NACK); continue; }
+      ctr_decrypt(base, off, buf, len);                       /* M5 */
+      if (flash_write(base + off, buf, len) != HAL_OK)
       { rx_flush(); uart_send_byte(NACK); continue; }
 
       written += len;

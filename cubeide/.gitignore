@@ -11,3 +11,7 @@ Drivers/
 keys/
 *.pem
 *.key
+
+# AES key is SECRET (used inside the BL)
+aes_key.h
+*.key
