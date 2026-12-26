@@ -9,7 +9,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 import hashlib
-SEC_VERSION = 1
+SEC_VERSION = next((int(a.split("=")[1]) for a in sys.argv if a.startswith("--sec=")), 1)
 IMG_MAGIC = 0x21474D49
 HDR_SIZE = 0x200
 ACK, NACK = 0x79, 0x1F
@@ -149,21 +149,19 @@ def main():
         # 5. END: BL checks CRC + version, writes seq, reboots
         ser.write(b"E")
         reply = b""
-        end = time.time() + 3
+        end = time.time() + 15
         while time.time() < end:                            # loop, never touch ser.timeout
             reply += ser.read(64)
             if b"\n" in reply and (b"rebooting" in reply or b"REJECT" in reply):
                 break
         print("  <", reply)
-        if b"REJECT lower" in reply:
-            print("FAIL: lower version refused, run again with --downgrade")
-        elif b"REJECT" in reply:
-            print("FAIL: rejected by BL:", reply.split(b"REJECT")[1].split(b"\r")[0].decode())
-        else:
-            print("FAIL: end rejected (CRC/size wrong?)")
-        if reply[:1] == bytes([ACK]) or b"rebooting" in reply:
+        if reply[:1] == bytes([ACK]):
             print("OK: update done, board reboots into the new image (TRIAL)")
             wait_for(ser, "boot slot", 3)                   # show the BL boot line
+        elif b"REJECT lower" in reply:
+            fail("lower version refused, run again with --downgrade")
+        elif b"REJECT" in reply:
+            fail("rejected by BL: " + reply.split(b"REJECT")[1].split(b"\r")[0].decode())
         else:
             fail("end rejected (CRC/size wrong?)")
 

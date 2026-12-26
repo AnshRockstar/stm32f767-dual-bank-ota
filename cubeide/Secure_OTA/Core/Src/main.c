@@ -144,6 +144,7 @@ static int image_valid(uint32_t base)
 
 	if(h->magic!=IMG_MAGIC) return 0;
 	if(h->size == 0 || h->size > (uint32_t)__slot_size-IMG_HDR_SIZE) return 0;
+
 	if(reset< app ||reset>= base+(uint32_t)__slot_size) return 0;
 	if(crc32_sw((const uint8_t *)app, h->size)!=h->crc32) return 0;
 	if (image_sig_check(base) != SIG_OK) return 0;
@@ -254,7 +255,33 @@ static int write_word_once(volatile uint32_t *w, uint32_t val)
 	return(st == HAL_OK && *w ==val)? 0:1;
 }
 
+/* ---- M4: anti-rollback counter in sector 4 ---- */
+#define SECCNT_BASE   0x08010000u          /* sector 4, 64 KB */
+#define SECCNT_WORDS  16384u               /* 64 KB / 4 */
 
+static uint32_t sec_min_read(void)
+{
+    volatile uint32_t *w = (volatile uint32_t *)SECCNT_BASE;
+    uint32_t n = 0;
+    while (n < SECCNT_WORDS && w[n] != FLAG_UNSET) n++;   /* count used words */
+    return n;
+}
+
+static void sec_min_raise(uint32_t target)
+{
+    volatile uint32_t *w = (volatile uint32_t *)SECCNT_BASE;
+    if (target > SECCNT_WORDS) return;      /* nonsense value: do nothing */
+    uint32_t n = sec_min_read();
+    if (n >= target) return;                /* already high enough */
+
+    HAL_FLASH_Unlock();
+    __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_EOP | FLASH_FLAG_ALL_ERRORS);
+    while (n < target) {
+        if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, (uint32_t)&w[n], 0) != HAL_OK) break;
+        n++;
+    }
+    HAL_FLASH_Lock();
+}
 
 #define SLOT_NONE  (-1)
 
@@ -264,6 +291,7 @@ static int slot_usable(int slot)
     volatile image_header_t *h = (volatile image_header_t *)base;
     if (!image_valid(base))    return 0;
     if (FLAG_IS_USED(h->bad))  return 0;
+    if (h->sec_version < sec_min_read()) return 0;   /* M4: too old, rollback */
     return 1;
 }
 
@@ -305,6 +333,8 @@ static void boot_decide(void)                        /* returns only if nothing 
         if (FLAG_IS_CONFIRMED(h->confirmed)) {
         	bl_print("boot slot "); bl_print(name); bl_print(" v");
         	bl_print_u32(h->version); bl_print(" (confirmed)\r\n");
+            sec_min_raise(h->sec_version);
+            bl_print("min_sec = "); bl_print_u32(sec_min_read()); bl_print("\r\n");
             jump_to_app(base + IMG_HDR_SIZE);
         }
 
@@ -444,6 +474,13 @@ for(;;)
         write_flag(base, &hc->bad);            /* never boot this one */
         uart_send_byte(NACK);
         bl_print("\r\nBL: REJECT preset flags\r\n");
+        continue;
+      }
+      if (hc->sec_version < sec_min_read())
+      {
+        write_flag(base, &hc->bad);
+        uart_send_byte(NACK);
+        bl_print("\r\nBL: REJECT sec_version too old (rollback)\r\n");
         continue;
       }
       uint32_t other =(slot ==SLOT_A)? SLOT_B:SLOT_A;
