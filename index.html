@@ -1,0 +1,12 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bootloader simulators</title>
+<meta name="description" content="Two interactive simulators for an STM32F767 dual-bank secure OTA bootloader.">
+<style>body{margin:0;background:#0a2540;color:#fff;font:17px/1.55 system-ui,sans-serif}main{max-width:720px;margin:0 auto;padding:48px 20px}h1{font-weight:300;font-size:clamp(32px,6vw,48px);line-height:1.1;margin:0 0 12px}p{color:#a9c3dc}a{color:#8fd3ff}a.c{display:block;background:#0f2f52;border-radius:12px;padding:18px 20px;margin:14px 0;text-decoration:none;color:#a9c3dc}a.c b{display:block;color:#8fd3ff;font-size:20px}a:focus-visible{outline:3px solid #ff5c8a;outline-offset:2px}</style>
+</head><body><main>
+<h1>Bootloader simulators</h1>
+<p>Two browser simulators for my STM32F767 dual-bank secure OTA bootloader.</p>
+<a class="c" href="vtor/"><b>VTOR simulator</b>Step through the jump from bootloader to app, and see what breaks when the app forgets to set VTOR.</a>
+<a class="c" href="secure-boot/"><b>Secure boot simulator</b>Sign a firmware image, attack it, and watch the bootloader accept or refuse it.</a>
+<p><a href="https://github.com/AnshRockstar/stm32f767-dual-bank-ota">Source code on GitHub</a></p>
+</main></body></html>

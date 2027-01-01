@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>VTOR simulator: how a Cortex-M7 finds its interrupt handlers</title>
+<meta name="description" content="An interactive step-through simulator of how a Cortex-M7 uses the VTOR register to find interrupt handlers when a bootloader jumps to an application. The reader steps through reset, the jump and a SysTick interrupt, and toggles whether the app sets VTOR. It shows a flash memory map with two vector tables beside a CPU register panel.">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@300;400;600;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:dark;--bg:#0a2540;--ink:#fff;--sky:#8fd3ff;--pink:#ff5c8a;--line:#23476b;--card:#0f2f52;--dim:#a9c3dc}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "Hanken Grotesk",system-ui,sans-serif;overflow-x:clip}
+header,main,section{max-width:1240px;margin:0 auto;padding:0 20px}
+h1{font-weight:300;font-size:clamp(32px,5vw,52px);line-height:1.05;margin:28px 0 8px}
+header p{color:var(--dim);max-width:70ch;margin:0 0 18px}
+.mono,code,pre{font-family:"JetBrains Mono",ui-monospace,monospace}
+.ctl{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:0 0 16px}
+button,select{font:600 15px "Hanken Grotesk",sans-serif;min-height:44px;padding:0 18px;border-radius:8px;border:1px solid var(--sky);background:transparent;color:var(--sky);cursor:pointer}
+button.pri{background:var(--sky);color:var(--bg)}
+button:disabled{opacity:.35;cursor:default}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid var(--pink);outline-offset:2px}
+label.tg{display:flex;gap:8px;align-items:center;min-height:44px;padding:0 12px;border-radius:8px;background:var(--card);cursor:pointer}
+label.tg input{width:20px;height:20px;accent-color:var(--pink)}
+.grid{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:20px}
+@media(max-width:820px){.grid{grid-template-columns:minmax(0,1fr)}}
+.map{background:var(--card);border-radius:12px;padding:14px}
+.map h2,.cpu h2{font-size:14px;font-weight:600;color:var(--dim);margin:0 0 10px}
+.reg{border-radius:8px;margin-bottom:10px;border:1px solid var(--line)}
+.reg .hd{display:flex;justify-content:space-between;gap:8px;padding:8px 12px;font-weight:600;flex-wrap:wrap}
+.reg .hd span{font:400 13px "JetBrains Mono",monospace;color:var(--dim)}
+.reg.vt{border-color:var(--sky)}
+.reg.active{box-shadow:0 0 0 2px var(--pink)}
+.row{display:grid;grid-template-columns:7.5em minmax(0,1fr) auto;gap:8px;padding:5px 12px;font:13px/1.4 "JetBrains Mono",monospace;border-top:1px solid var(--line);transition:background .25s}
+.row .v{color:var(--sky);text-align:end}
+.row.hit{background:var(--pink);color:var(--bg)}
+.row.hit .v{color:var(--bg);font-weight:600}
+.code{padding:8px 12px;color:var(--dim);font-size:14px}
+.gap{color:var(--dim);font-size:13px;text-align:center;padding:4px 0 10px}
+.cpu{display:flex;flex-direction:column;gap:14px}
+.regs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.r{background:var(--card);border-radius:10px;padding:10px 12px;transition:box-shadow .25s}
+.r b{display:block;font-size:13px;color:var(--dim);font-weight:600}
+.r span{font:600 clamp(14px,2.2vw,19px) "JetBrains Mono",monospace;color:var(--sky);overflow-wrap:anywhere}
+.r.chg{box-shadow:0 0 0 2px var(--pink)}
+.step{background:#fff;color:#0a2540;border-radius:12px;padding:16px 18px}
+.step .n{font-size:13px;font-weight:700;color:var(--pink)}
+.step h3{margin:2px 0 6px;font-size:22px;line-height:1.15}
+.step p{margin:0 0 8px}
+.step pre{background:#0a2540;color:#8fd3ff;padding:10px 12px;border-radius:8px;margin:8px 0 0;font-size:13px;overflow-x:auto}
+.calc{font:600 15px "JetBrains Mono",monospace;background:#ffe3ea;color:#0a2540;padding:8px 12px;border-radius:8px;margin-top:8px;overflow-wrap:anywhere}
+.verdict{border-radius:10px;padding:12px 14px;font-weight:600}
+.verdict.ok{background:#8fd3ff;color:#0a2540}.verdict.bad{background:var(--pink);color:#0a2540}
+.dots{display:flex;gap:6px;flex-wrap:wrap}
+.dots i{width:28px;height:6px;border-radius:3px;background:var(--line)}.dots i.on{background:var(--pink)}
+section{margin:36px auto 48px}
+section h2{font-weight:300;font-size:clamp(26px,3.5vw,36px);line-height:1.1;margin:0 0 14px}
+.flow{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+@media(max-width:820px){.flow{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}}
+.f{background:var(--card);border-radius:10px;padding:12px 14px}
+.f b{display:block;color:var(--sky)}.f small{color:var(--dim);font-size:14px}
+a{color:var(--sky)}
+.note{color:var(--dim);font-size:14px;max-width:80ch}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style></head><body>
+<header>
+<h1>How VTOR picks the interrupt handler</h1>
+<p>Step through what the Cortex-M7 does from power-on to the app's first SysTick interrupt. Turn off "App sets VTOR" to see the bug that happens when the app forgets this line.</p>
+<div class="ctl">
+<button id="prev">◀ Back</button><button id="next" class="pri">Next step ▶</button><button id="rst">Restart</button>
+<select id="slot" aria-label="App build"><option value="A">App build: SlotA (0x08020200)</option><option value="B">App build: SlotB (0x08120200)</option></select>
+<label class="tg"><input type="checkbox" id="fix" checked> App sets VTOR</label>
+</div>
+</header>
+<main class="grid">
+<div class="map"><h2>Flash memory (what the CPU can read)</h2><div id="mem"></div></div>
+<div class="cpu">
+<div class="regs">
+<div class="r" id="rVTOR"><b>SCB->VTOR</b><span></span></div>
+<div class="r" id="rMSP"><b>MSP (stack)</b><span></span></div>
+<div class="r" id="rPC"><b>PC (running)</b><span></span></div>
+</div>
+<div class="dots" id="dots"></div>
+<div class="step" id="step"></div>
+<div id="verdict"></div>
+</div>
+</main>
+<section>
+<h2>One project, two builds</h2>
+<div class="flow">
+<div class="f"><b>Same C code</b><small>main.c, HAL, startup file. One project, Secure_OTA_App.</small></div>
+<div class="f"><b>Build config SlotA / SlotB</b><small>Each config is a saved set of build settings. The only difference is which linker script it uses.</small></div>
+<div class="f"><b>Linker script</b><small>SLOTA.ld says FLASH at 0x08020200, SLOTB.ld says 0x08120200. The linker writes those addresses into every pointer.</small></div>
+<div class="f"><b>Two outputs</b><small>SlotA/Secure_OTA_App.bin and SlotB/Secure_OTA_App.bin. ota.py sends the one for the inactive slot.</small></div>
+</div>
+<p class="note">Change the build selector above to SlotB and step through again: the app's vector table, its Reset_Handler and the value it writes into VTOR all move to bank 2, with no change to the C code. That works because <code>g_pfnVectors</code> is a linker-placed symbol. The handler addresses here are illustrative; they are odd because bit 0 marks Thumb code. On the F767 the boot actually starts through the ITCM alias 0x00200000 of the same flash, shown as 0x08000000 for clarity. The bootloader in the repository also sets VTOR just before it jumps, as a second safety net; this page leaves that out to show why the app needs its own line.</p>
+<p class="note"><a href="https://github.com/AnshRockstar/stm32f767-dual-bank-ota">Source code on GitHub</a> · <a href="../secure-boot/">Secure boot simulator</a></p>
+</section>
+<script>
+{
+const $=id=>document.getElementById(id);
+const hex=n=>'0x'+n.toString(16).toUpperCase().padStart(8,'0');
+const BL=0x08000000;
+let i=0;
+const base=()=>$('slot').value==='A'?0x08020200:0x08120200;
+const rows=b=>[[0x00,'Initial SP',0x2007FFE0],[0x04,'Reset_Handler',b+0xA2D],[0x0C,'HardFault_Handler',b+0xB15],[0x3C,'SysTick_Handler',b+0xC11],[0xDC,'USART3_IRQHandler',b+0xD41]];
+function table(id,name,b,sub){
+ return `<div class="reg vt" id="t${id}"><div class="hd">${name}<span>${hex(b)}</span></div>`+
+ rows(b).map(([o,n,v])=>`<div class="row" id="${id}${o}"><span>+${'0x'+o.toString(16).toUpperCase().padStart(2,'0')}</span><span>${n}</span><span class="v">${hex(v)}</span></div>`).join('')+
+ `<div class="code">${sub}</div></div>`;
+}
+function drawMem(){
+ const a=base();
+ $('mem').innerHTML=table('b','Bootloader vector table',BL,'Bootloader code (.text) … up to 0x0800FFFF')+
+ `<div class="gap">anti-rollback counter${$('slot').value==='B'?' · slot A · unused bank 2 sectors · slot B':' · slot A'} header (0x200 bytes)</div>`+
+ table('a',`App vector table, g_pfnVectors (${$('slot').value==='A'?'slot A, bank 1':'slot B, bank 2'})`,a,'App code (.text) …');
+}
+function steps(){
+ const a=base(),fix=$('fix').checked,vApp=fix?a:BL;
+ return [
+ {t:'Power on / reset',p:'Nothing runs yet. The hardware loads VTOR with the boot address, so the CPU will look for a vector table at the start of flash.',v:BL,m:'—',pc:'—',hl:[]},
+ {t:'CPU reads word 0: the stack pointer',p:'The very first thing the core does is read the 32-bit word at VTOR + 0x00 and put it in MSP. No code has run yet.',calc:`MSP = *(VTOR + 0x00) = *(${hex(BL)})`,v:BL,m:hex(0x2007FFE0),pc:'—',hl:['b0']},
+ {t:'CPU reads word 1: the reset vector',p:'Then it reads VTOR + 0x04 and jumps there. That is the bootloader\'s Reset_Handler, which copies .data, clears .bss and calls main().',calc:`PC = *(VTOR + 0x04) = ${hex(BL+0xA2D)}`,v:BL,m:hex(0x2007FFE0),pc:hex(BL+0xA2D),hl:['b4'],run:'b'},
+ {t:'Bootloader decides to jump to the app',p:'The bootloader reads the app\'s own table, which sits right after the 0x200-byte image header: word 0 is the app\'s stack, word 1 its Reset_Handler. It disables interrupts, stops SysTick, loads MSP and jumps. Note that the jump itself does not change VTOR.',code:`uint32_t sp    = *(uint32_t*)${hex(a)};\nuint32_t reset = *(uint32_t*)(${hex(a)} + 4);\n__disable_irq();  SysTick->CTRL = 0;\n__set_MSP(sp);\n((void(*)(void))reset)();`,v:BL,m:hex(0x2007FFE0),pc:hex(a+0xA2D),hl:['a0','a4'],run:'a'},
+ {t:fix?'App main(): set VTOR to its own table':'App main(): VTOR line missing',p:fix?'Before HAL_Init(), the app points VTOR at g_pfnVectors. The linker placed that table at the start of the app image, so the value is right for whichever build you flashed.':'The app forgot the line. VTOR still points at the bootloader\'s table at 0x08000000. Nothing breaks yet, because no interrupt has fired.',code:fix?`extern uint32_t g_pfnVectors[];\nSCB->VTOR = (uint32_t)g_pfnVectors;  // = ${hex(a)}\n__DSB();`:`/* USER CODE BEGIN 1 */\n/* (empty) */`,v:vApp,m:hex(0x2007FFE0),pc:hex(a+0x1F1),hl:[],run:'a',chg:fix},
+ {t:'HAL_Init() starts SysTick',p:'SysTick is exception number 15. Every 1 ms it will interrupt the CPU. HAL_Delay() waits for the SysTick handler to increment uwTick.',v:vApp,m:hex(0x2007FFE0),pc:hex(a+0x2A9),hl:[],run:'a'},
+ {t:'SysTick fires: the CPU looks up the handler',p:'The hardware has no idea which program is "current". It only does this sum, using whatever VTOR holds right now:',calc:`handler = *(VTOR + 15×4) = *(${hex(vApp)} + 0x3C) = ${hex(vApp+0xC11)}`,v:vApp,m:hex(0x2007FFE0),pc:hex(vApp+0xC11),hl:[(fix?'a':'b')+'60'],run:fix?'a':'b',end:true}
+ ];
+}
+function render(){
+ drawMem();
+ const S=steps(),s=S[i],prev=S[i-1];
+ $('rVTOR').querySelector('span').textContent=hex(s.v);
+ $('rMSP').querySelector('span').textContent=s.m;
+ $('rPC').querySelector('span').textContent=s.pc;
+ for(const [k,val] of [['rVTOR',s.v],['rMSP',s.m],['rPC',s.pc]]){const p=prev&&{rVTOR:prev.v,rMSP:prev.m,rPC:prev.pc}[k];$(k).classList.toggle('chg',!!prev&&p!==val)}
+ s.hl.forEach(h=>$(h)&&$(h).classList.add('hit'));
+ if(s.run)$('t'+s.run).classList.add('active');
+ $('step').innerHTML=`<div class="n">Step ${i+1} of ${S.length}</div><h3></h3><p></p>`+(s.calc?`<div class="calc"></div>`:'')+(s.code?`<pre></pre>`:'');
+ $('step').querySelector('h3').textContent=s.t;$('step').querySelector('p').textContent=s.p;
+ if(s.calc)$('step').querySelector('.calc').textContent=s.calc;
+ if(s.code)$('step').querySelector('pre').textContent=s.code;
+ const fix=$('fix').checked;
+ $('verdict').className=s.end?'verdict '+(fix?'ok':'bad'):'';
+ $('verdict').textContent=!s.end?'':fix?'✓ App\'s SysTick_Handler runs. uwTick increments, HAL_Delay() works, the LED blinks.':'✗ The BOOTLOADER\'s SysTick_Handler runs. It increments the bootloader\'s own uwTick (a different RAM address), so the app\'s uwTick never changes. HAL_Delay() waits forever and the LED never blinks. If the bootloader handler touches anything the app has reused, you get a HardFault instead.';
+ $('dots').innerHTML=S.map((_,k)=>`<i class="${k<=i?'on':''}"></i>`).join('');
+ $('prev').disabled=i===0;$('next').disabled=i===S.length-1;
+}
+$('next').onclick=()=>{i++;render()};$('prev').onclick=()=>{i--;render()};$('rst').onclick=()=>{i=0;render()};
+$('slot').onchange=render;$('fix').onchange=render;
+document.addEventListener('keydown',e=>{if(e.key==='ArrowRight'&&i<6){i++;render()}if(e.key==='ArrowLeft'&&i>0){i--;render()}});
+render();
+}
+</script>
+</body></html>

@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Secure boot simulator: sign and attack a firmware image</title>
+<meta name="description" content="An interactive secure boot simulator for a microcontroller bootloader. You generate an ECDSA key pair, sign a firmware image, attack it (tamper a byte, change the version, sign with a fake key) and watch the bootloader accept or refuse it, using real SHA-256 and ECDSA in the browser. Also compares CRC with a hash and steps through the chain of trust on an MCU and on a Linux processor.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@300;500;700&family=Inter:wght@400;600&display=swap">
+<style>
+:root{color-scheme:dark;--bg:#1a0f1f;--ink:#f6eef8;--mut:#b9a9c4;--card:#251729;--line:#3b2741;--rose:#ff8fa3;--dusk:#8f7aa8;--ok:#7be3a8;--bad:#ff6b6b}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3{font-family:"Inter Tight",Inter,sans-serif;line-height:1.05;margin:0 0 .4em}
+h1{font-weight:300;font-size:clamp(34px,6vw,52px)}
+h2{font-weight:500;font-size:clamp(26px,4vw,36px);margin-top:.2em}
+h3{font-weight:500;font-size:19px}
+main{max-width:1240px;margin:0 auto;padding:28px 18px 60px}
+p{max-width:70ch;color:var(--mut)}
+a{color:var(--rose)}
+b,strong{color:var(--ink)}
+section{padding:36px 0;border-top:1px solid var(--line)}
+section:first-of-type{border:0;padding-top:8px}
+.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
+@media(max-width:860px){.grid{grid-template-columns:minmax(0,1fr)}}
+.box{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px}
+.box h3 span{color:var(--dusk);font-weight:400;font-size:14px;display:block;margin-top:4px}
+button{font:600 15px Inter,sans-serif;min-height:44px;padding:0 16px;border-radius:10px;border:1px solid var(--dusk);background:transparent;color:var(--ink);cursor:pointer}
+button.main{background:var(--rose);border-color:var(--rose);color:#1a0f1f}
+button:disabled{opacity:.4;cursor:default}
+button:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid var(--rose);outline-offset:2px}
+.row{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}
+code,.hex{font:13px/1.45 ui-monospace,Menlo,Consolas,monospace;overflow-wrap:anywhere;color:#e6d8ee}
+.hex{display:block;background:#140b18;border-radius:8px;padding:8px 10px;margin:4px 0 10px;min-height:2.2em}
+.lbl{font-size:13px;color:var(--mut)}
+.atk label{display:flex;gap:10px;align-items:flex-start;padding:8px 0;border-bottom:1px solid var(--line);cursor:pointer}
+.atk input{width:20px;height:20px;margin-top:2px;accent-color:var(--rose)}
+.atk small{display:block;color:var(--mut)}
+.board{display:flex;gap:14px;align-items:center;margin:8px 0 12px}
+.led{width:46px;height:46px;border-radius:50%;background:#3a2a3f;box-shadow:inset 0 0 0 3px #00000055;flex:none;transition:.3s}
+.led.g{background:var(--ok);box-shadow:0 0 28px var(--ok)}
+.led.r{background:var(--bad);box-shadow:0 0 28px var(--bad)}
+.log{list-style:none;padding:0;margin:0;font-size:14px}
+.log li{padding:5px 0;border-bottom:1px dashed var(--line)}
+.log .ok{color:var(--ok)}.log .no{color:var(--bad)}
+.verdict{font:500 22px "Inter Tight",sans-serif}
+.steps{display:flex;flex-wrap:wrap;gap:0;margin:14px 0}
+.lnk{flex:1 1 140px;padding:14px 12px;border:1px solid var(--line);background:var(--card);position:relative;cursor:pointer;text-align:left;border-radius:0;min-height:96px}
+.lnk:first-child{border-radius:12px 0 0 12px}.lnk:last-child{border-radius:0 12px 12px 0}
+.lnk b{display:block;font-family:"Inter Tight";font-weight:500;font-size:17px}
+.lnk small{color:var(--mut);font-weight:400}
+.lnk.on{border-color:var(--ok);box-shadow:inset 0 -4px 0 var(--ok)}
+.lnk.brk{border-color:var(--bad);box-shadow:inset 0 -4px 0 var(--bad)}
+.lnk.off{opacity:.35}
+@media(max-width:700px){.lnk,.lnk:first-child,.lnk:last-child{border-radius:10px;flex-basis:100%;min-height:0}}
+textarea{width:100%;font:15px ui-monospace,Menlo,monospace;background:#140b18;color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:10px;min-height:70px}
+.hdr{display:flex;border-radius:10px;overflow:hidden;font-size:13px;margin:12px 0}
+.hdr div{padding:12px 8px;text-align:center;color:#1a0f1f;font-weight:600}
+.legend{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px}
+table{border-collapse:collapse;width:100%;font-size:15px}
+td,th{padding:9px 8px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+th{color:var(--dusk);font-weight:600}
+.scroll{overflow-x:auto}
+.note{font-size:13px;color:var(--mut)}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style></head><body><main>
+
+<section>
+<h1>Secure boot: the bootloader only runs firmware you signed</h1>
+<p>Real <b>SHA-256</b> and <b>ECDSA P-256</b> run in this page, the same algorithms the STM32 bootloader uses. Go left to right: make keys, sign an image, then try to sneak a bad image past the bootloader.</p>
+
+<div class="grid">
+ <div class="box">
+  <h3>1. Your PC <span>keeps the private key, never ships it</span></h3>
+  <div class="row"><button class="main" id="kg">Generate key pair</button></div>
+  <div class="lbl">Private key (secret stamp, stays on PC)</div><span class="hex" id="priv">–</span>
+  <div class="lbl">Public key (copied into bootloader)</div><span class="hex" id="pub">–</span>
+  <div class="lbl">Firmware</div>
+  <div class="row"><button id="v1">Build app v2</button></div>
+  <div class="lbl">SHA-256 of header + app (fingerprint)</div><span class="hex" id="h1">–</span>
+  <div class="row"><button class="main" id="sg" disabled>Sign image</button></div>
+  <div class="lbl">Signature (64 bytes, put in header)</div><span class="hex" id="sig">–</span>
+ </div>
+
+ <div class="box atk">
+  <h3>2. On the wire <span>pick an attack, or none</span></h3>
+  <label><input type="radio" name="a" value="none" checked><span><b>No attack</b><small>Image arrives exactly as signed.</small></span></label>
+  <label><input type="radio" name="a" value="byte"><span><b>Flip 1 byte of the app</b><small>Malware patch, or a single bit error.</small></span></label>
+  <label><input type="radio" name="a" value="ver"><span><b>Change version 2 → 9</b><small>Tries to block future updates.</small></span></label>
+  <label><input type="radio" name="a" value="crc"><span><b>Flip a byte and fix the CRC</b><small>Easy: anyone can recompute a CRC.</small></span></label>
+  <label><input type="radio" name="a" value="fake"><span><b>Attacker signs with own key</b><small>Valid signature, wrong key.</small></span></label>
+  <label><input type="radio" name="a" value="nosig"><span><b>No signature at all</b><small>A CRC-only image.</small></span></label>
+  <div class="row"><button class="main" id="go" disabled>Send + reset board</button></div>
+ </div>
+
+ <div class="box">
+  <h3>3. Bootloader on the board <span>public key only, checks at every boot</span></h3>
+  <div class="board"><div class="led" id="led"></div><div class="verdict" id="vd">Waiting for an image</div></div>
+  <ul class="log" id="log"></ul>
+ </div>
+</div>
+<p class="note">Keys are made fresh in your browser each time and never leave this page.</p>
+</section>
+
+<section>
+<h2>CRC catches accidents, a hash plus signature catches attackers</h2>
+<p>Type anything. Change one letter and watch both values. The CRC is short and can be forced back to any value on purpose. SHA-256 changes completely and cannot be forced, but alone it is still not enough: the attacker can compute it too. Only the signature needs a secret.</p>
+<textarea id="tx">LED blink app v2</textarea>
+<div class="legend">
+ <div><div class="lbl">CRC32</div><span class="hex" id="crc">–</span></div>
+ <div><div class="lbl">SHA-256</div><span class="hex" id="sha">–</span></div>
+</div>
+<div class="scroll"><table>
+<tr><th>Check</th><th>Answers</th><th>Needs a secret?</th><th>Stops attacker?</th></tr>
+<tr><td>CRC32</td><td>Did bytes arrive intact?</td><td>No</td><td>No</td></tr>
+<tr><td>SHA-256 hash</td><td>Is this exactly that file?</td><td>No</td><td>No, alone</td></tr>
+<tr><td>Signature (ECDSA)</td><td>Did the key owner approve it?</td><td>Yes, private key</td><td>Yes</td></tr>
+<tr><td>Encryption (AES)</td><td>Can anyone read it?</td><td>Yes, AES key</td><td>Hides code, does not prove origin</td></tr>
+</table></div>
+</section>
+
+<section>
+<h2>Chain of trust: every stage checks the next before jumping</h2>
+<p>Click a stage to tamper with it. The stage before it refuses to jump, so nothing after it runs. The first stage cannot be checked by anyone, so it must be impossible to change: that is the root of trust.</p>
+<div class="row"><button id="cm" class="main">STM32F767 bootloader</button><button id="cp">Linux processor (i.MX, STM32MP)</button><button id="cr">Reset chain</button></div>
+<div class="steps" id="ch"></div>
+<p id="cmsg" class="verdict" style="font-size:19px"></p>
+</section>
+
+<section>
+<h2>Where it sits in the image header</h2>
+<p>Every image starts with a 0x200-byte header. The signature covers magic, version, size, sec_version and the app, so none of them can be changed after signing. The status flags and seq stay outside the signature because the bootloader and the app write them later on the board. This page signs a shorter header without sec_version.</p>
+<div class="hdr">
+ <div style="flex:4;background:var(--rose)">magic · version · size</div>
+ <div style="flex:1.2;background:var(--dusk)">crc</div>
+ <div style="flex:3;background:#c9b8d6">flags · seq (not signed)</div>
+ <div style="flex:4;background:var(--ok)">signature 64 B</div>
+ <div style="flex:2;background:var(--rose)">sec_version</div>
+ <div style="flex:2;background:#4a3550;color:var(--ink)">nonce · free</div>
+</div>
+<div class="scroll"><table>
+<tr><th>Part</th><th>Where</th><th>What it does</th></tr>
+<tr><td>Keys and signing</td><td>keygen.py, ota.py</td><td>Make the keys once; sign header fields + app on the PC</td></tr>
+<tr><td>Secure boot</td><td>Bootloader</td><td>SHA-256 + ECDSA P-256 (micro-ecc), checked at upload and at every boot</td></tr>
+<tr><td>Anti-rollback</td><td>Bootloader</td><td>Refuses images with an older sec_version</td></tr>
+<tr><td>Encrypted transfer</td><td>ota.py, bootloader</td><td>AES-128-CTR, new nonce for each upload</td></tr>
+<tr><td>Lock-down</td><td>Option bytes</td><td>Write protection + RDP level 1, for a production board</td></tr>
+</table></div>
+<p><a href="https://github.com/AnshRockstar/stm32f767-dual-bank-ota">Source code on GitHub</a> · <a href="../vtor/">VTOR simulator</a></p>
+</section>
+</main>
+
+<script>
+{
+const $=i=>document.getElementById(i);
+const enc=new TextEncoder();
+const hex=b=>[...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join('');
+const short=h=>h.length>48?h.slice(0,24)+'…'+h.slice(-16):h;
+let keys=null,img=null,sig=null;
+const crcT=(()=>{const t=[];for(let n=0;n<256;n++){let c=n;for(let k=0;k<8;k++)c=c&1?0xEDB88320^(c>>>1):c>>>1;t[n]=c>>>0}return t})();
+const crc32=b=>{let c=0xFFFFFFFF;for(const x of b)c=crcT[(c^x)&255]^(c>>>8);return((c^0xFFFFFFFF)>>>0).toString(16).padStart(8,'0')};
+const sha=async b=>hex(await crypto.subtle.digest('SHA-256',b));
+
+function build(ver){
+  const app=enc.encode('APP: blink blue LED, kick IWDG, confirm after 5 s. '.repeat(6));
+  const h=new Uint8Array(12);const dv=new DataView(h.buffer);
+  dv.setUint32(0,0x21474D49,true);dv.setUint32(4,ver,true);dv.setUint32(8,app.length,true);
+  const all=new Uint8Array(12+app.length);all.set(h);all.set(app,12);return all;
+}
+async function show(){ $('h1').textContent=img?short(await sha(img)):'–'; }
+
+$('kg').onclick=async()=>{
+  keys=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
+  const pr=await crypto.subtle.exportKey('jwk',keys.privateKey);
+  const pu=await crypto.subtle.exportKey('raw',keys.publicKey);
+  $('priv').textContent=short(pr.d);$('pub').textContent=short(hex(pu).slice(2));
+  sig=null;$('sig').textContent='–';$('sg').disabled=!img;$('go').disabled=true;
+};
+$('v1').onclick=async()=>{img=build(2);sig=null;$('sig').textContent='–';await show();$('sg').disabled=!keys;$('go').disabled=true;};
+$('sg').onclick=async()=>{
+  sig=await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},keys.privateKey,img);
+  $('sig').textContent=short(hex(sig));$('go').disabled=false;
+};
+
+$('go').onclick=async()=>{
+  const a=document.querySelector('input[name=a]:checked').value;
+  let rx=img.slice(),rs=sig,crcSent=crc32(img),crcOk=true;
+  const log=[];const L=(t,c)=>log.push(`<li class="${c||''}">${t}</li>`);
+  if(a==='byte'){rx[40]^=1;}
+  if(a==='ver'){new DataView(rx.buffer).setUint32(4,9,true);}
+  if(a==='crc'){rx[40]^=1;crcSent=crc32(rx);}
+  if(a==='fake'){rx[40]^=1;const k=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},false,['sign']);rs=await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},k.privateKey,rx);crcSent=crc32(rx);}
+  if(a==='nosig'){rs=null;}
+  crcOk=crc32(rx)===crcSent;
+  L('BL: magic IMG! ok, size ok','ok');
+  L(crcOk?'CRC32 ok':'CRC32 mismatch',crcOk?'ok':'no');
+  let ok=crcOk;
+  if(ok){
+    const h=await sha(rx);L('SHA-256 of received image: <code>'+short(h)+'</code>');
+    if(!rs){L('No signature in header','no');ok=false;}
+    else{
+      const v=await crypto.subtle.verify({name:'ECDSA',hash:'SHA-256'},keys.publicKey,rs,rx);
+      L(v?'Signature verified with your public key':'Signature does NOT match your public key',v?'ok':'no');ok=v;
+    }
+  }else L('Stop: image not even intact','no');
+  const ver=new DataView(rx.buffer).getUint32(4,true);
+  $('led').className='led '+(ok?'g':'r');
+  $('vd').textContent=ok?`Boot app v${ver}`:'Refused, stay in bootloader';
+  if(!ok&&a==='crc')L('A CRC-only bootloader would have booted this.','no');
+  if(!ok&&a==='ver')L('Version is inside the signed bytes, so changing it breaks the signature.','no');
+  $('log').innerHTML=log.join('');
+};
+
+const tx=$('tx');const upd=async()=>{const b=enc.encode(tx.value);$('crc').textContent=crc32(b);$('sha').textContent=await sha(b);};
+tx.addEventListener('input',upd);upd();
+
+const chains={
+ m:[['Bootloader','Root of trust: locked by WRP + RDP in production'],['App slot A/B','Checked by bootloader: SHA-256 + ECDSA']],
+ p:[['Boot ROM','Root of trust: burned in silicon'],['Key hash in OTP fuses','Checks the public key itself'],['SPL / TF-A','Checked by ROM (HAB / AHAB)'],['U-Boot','Checked by SPL'],['Kernel + DTB','FIT image signature'],['Root filesystem','dm-verity']]
+};
+let cur='m',broken=-1;
+function draw(){
+  const c=chains[cur];
+  $('ch').innerHTML=c.map((s,i)=>`<button class="lnk ${broken<0||i<broken?'on':i===broken?'brk':'off'}" data-i="${i}"><b>${s[0]}</b><small>${s[1]}</small></button>`).join('');
+  $('cmsg').textContent=broken<0?'All stages verified: system runs only trusted code.':broken===0?'The root of trust itself was changed. Nothing can detect this, which is why it must be locked in ROM, fuses or write-protected flash.':`${c[broken-1][0]} refused to start ${c[broken][0]}. Everything after it stays off.`;
+  $('cmsg').style.color=broken<0?'var(--ok)':'var(--bad)';
+}
+$('ch').onclick=e=>{const b=e.target.closest('.lnk');if(b){broken=+b.dataset.i;draw();}};
+$('cm').onclick=()=>{cur='m';broken=-1;draw();};
+$('cp').onclick=()=>{cur='p';broken=-1;draw();};
+$('cr').onclick=()=>{broken=-1;draw();};
+draw();
+}
+</script>
+</body></html>
